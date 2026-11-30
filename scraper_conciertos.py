@@ -276,6 +276,23 @@ def scrape_factormetal_playwright(page):
         if titulo.lower() in basura:
             return False
 
+        # Algunos bloques de la ficha muestran la fecha/hora como heading.
+        # No deben convertirse en un evento independiente.
+        titulo_sin_icono = re.sub(r"^[^\w]+", "", titulo).strip()
+        if re.match(
+            rf"^\d{{1,2}}\s+(?:{meses})\s*,?\s*\d{{4}}\s*\|\s*\d{{1,2}}:\d{{2}}",
+            titulo_sin_icono,
+            re.IGNORECASE
+        ):
+            return False
+
+        if re.match(
+            r"^(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)(?:\s*-\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?$",
+            titulo_sin_icono,
+            re.IGNORECASE
+        ):
+            return False
+
         return True
 
     def encontrar_bloque_evento(nodo):
