@@ -244,18 +244,18 @@ def scrape_factormetal_playwright(page):
         "septiembre|octubre|noviembre|diciembre"
     )
     fecha_re = re.compile(
-        rf"\\b(\\d{{1,2}}\\s+(?:{meses})\\s*,?\\s*\\d{{4}})\\b",
+        rf"\b(\d{{1,2}}\s+(?:{meses})\s*,?\s*\d{{4}})\b",
         re.IGNORECASE
     )
 
     def limpiar_texto(texto):
-        texto = re.sub(r"\\s+", " ", texto or "").strip()
+        texto = re.sub(r"\s+", " ", texto or "").strip()
         return texto.strip(" -·|")
 
     def extraer_ciudad(texto):
         patrones = [
-            r"@\\s*(Bogot(?:á|a)|Medell(?:í|i)n|Cali|Barranquilla)\\b",
-            r"\\b(Bogot(?:á|a))\\b"
+            r"@\s*(Bogot(?:á|a)|Medell(?:í|i)n|Cali|Barranquilla)\b",
+            r"\b(Bogot(?:á|a))\b"
         ]
         for patron in patrones:
             m = re.search(patron, texto, re.IGNORECASE)
@@ -263,20 +263,139 @@ def scrape_factormetal_playwright(page):
                 return m.group(1)
         return ""
 
-    def extraer_titulo(contenedor):
-        candidatos = contenedor.select("h1, h2, h3, h4, h5, h6, .entry-title, .tribe-events-list-event-title, .tribe-events-calendar-list__event-title")
-        for tag in candidatos:
-            texto = limpiar_texto(tag.get_text(" ", strip=True))
-            if texto and len(texto) >= 4:
-                return texto
+    def es_titulo_util(titulo):
+        titulo = limpiar_texto(titulo)
+        if not titulo or len(titulo) < 4:
+            return False
 
-        # Fallback: buscar el enlace del evento.
-        for a in contenedor.select("a[href*='/evento/'], a[href*='/eventos/']"):
-            texto = limpiar_texto(a.get_text(" ", strip=True))
-            if texto and len(texto) >= 4:
-                return texto
+        basura = {
+            "eventos", "conciertos", "conciertos de rock y metal en colombia",
+            "ver mapa", "agregar a calendario", "comprar", "tickets",
+            "entradas", "más información"
+        }
+        if titulo.lower() in basura:
+            return False
+
+        # Algunos bloques de la ficha muestran la fecha/hora como heading.
+        # No deben convertirse en un evento independiente.
+        titulo_sin_icono = re.sub(r"^[^\w]+", "", titulo).strip()
+        if re.match(
+            rf"^\d{{1,2}}\s+(?:{meses})\s*,?\s*\d{{4}}\s*\|\s*\d{{1,2}}:\d{{2}}",
+            titulo_sin_icono,
+            re.IGNORECASE
+        ):
+            return False
+
+        if re.match(
+            r"^(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)(?:\s*-\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?$",
+            titulo_sin_icono,
+            re.IGNORECASE
+        ):
+            return False
+
+        # La ficha también contiene headings de ubicación. No son eventos.
+        if titulo_sin_icono.lower().startswith(("teatro ", "📍", "bogotá, ", "bogota, ")):
+            return False
+
+        if re.search(r"\b(?:Cra\.?|Carrera)\s*\d+", titulo_sin_icono, re.IGNORECASE):
+            return False
+
+        if re.search(r"\b(?:Bogotá|Bogota),\s*(?:Cundinamarca|Bogota D\.?C\.?)\b", titulo_sin_icono, re.IGNORECASE):
+            return False
+
+        return True
+
+    def encontrar_bloque_evento(nodo):
+        """
+        Parte de un heading o enlace y sube solo hasta el primer contenedor
+        que tenga fecha + ciudad. Evita usar un contenedor gigante que agrupe
+        varios conciertos.
+        """
+        contenedor = nodo
+        mejor = None
+
+        for _ in range(5):
+            texto = limpiar_texto(contenedor.get_text(" ", strip=True))
+
+            if len(texto) > 2500:
+                break
+
+            if fecha_re.search(texto) and extraer_ciudad(texto):
+                mejor = contenedor
+                break
+
+            padre = contenedor.parent
+            if not padre:
+                break
+
+            contenedor = padre
+
+        return mejor
+
+    def extraer_titulo_desde_nodo(nodo, bloque):
+        # Si partimos de un heading, ese heading es el candidato más fiable.
+        if nodo.name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            titulo = limpiar_texto(nodo.get_text(" ", strip=True))
+            if es_titulo_util(titulo):
+                return titulo
+
+        # Si partimos de un enlace, preferir su propio texto.
+        if nodo.name == "a":
+            titulo = limpiar_texto(nodo.get_text(" ", strip=True))
+            if es_titulo_util(titulo):
+                return titulo
+
+        # Buscar títulos dentro del bloque, pero ignorar el H1 general de la página.
+        candidatos = bloque.select(
+            "h2, h3, h4, h5, h6, "
+            ".entry-title, .tribe-events-list-event-title, "
+            ".tribe-events-calendar-list__event-title"
+        )
+
+        for tag in candidatos:
+            titulo = limpiar_texto(tag.get_text(" ", strip=True))
+            if es_titulo_util(titulo):
+                return titulo
 
         return ""
+
+    def extraer_lugar(bloque, texto):
+        selectores = [
+            ".tribe-events-venue-details",
+            ".tribe-events-calendar-list__event-venue",
+            ".event-venue",
+            ".venue",
+            "[class*='venue']"
+        ]
+
+        for selector in selectores:
+            tag = bloque.select_one(selector)
+            if tag:
+                lugar = limpiar_texto(tag.get_text(" ", strip=True))
+                if lugar:
+                    return lugar
+
+        # Fallback para el formato usado por Factor Metal.
+        ubicacion_match = re.search(
+            r"📍\s*(.+?)(?=\s+(?:Ver Mapa|Agregar a Calendario)\b|$)",
+            texto,
+            re.IGNORECASE
+        )
+        if ubicacion_match:
+            lugar = limpiar_texto(ubicacion_match.group(1))
+
+            # Evitar arrastrar los artistas que aparecen después de la dirección
+            # cuando el sitio los concatena en el mismo texto.
+            lugar = re.split(
+                r"\s+(?:Titán|Yimark|Katarsis|Aquelarre)\b",
+                lugar,
+                maxsplit=1,
+                flags=re.IGNORECASE
+            )[0].strip()
+
+            return lugar
+
+        return "Bogotá (venue no especificado)"
 
     try:
         log("Abriendo Factor Metal (Agenda de Conciertos)...")
@@ -286,53 +405,25 @@ def scrape_factormetal_playwright(page):
         html = page.content()
         soup = BeautifulSoup(html, "html.parser")
 
-        # La estructura de Factor Metal puede cambiar. No dependemos solo de H2:
-        # probamos bloques de eventos, artículos y enlaces de evento.
+        # Trabajamos con elementos que pueden representar directamente el
+        # nombre de un evento. No usamos todos los contenedores [class*=event]
+        # porque algunos abarcan múltiples conciertos.
         candidatos = soup.select(
-            ".type-tribe_events, "
-            ".tribe-events-calendar-list__event-row, "
-            "article, "
-            ".event-item, "
-            "[class*='event'], "
+            "h1, h2, h3, h4, h5, h6, "
             "a[href*='/evento/'], "
-            "a[href*='/eventos/']"
+            "a[href*='/eventos/'], "
+            "a[href*='/concierto/'], "
+            "a[href*='/conciertos/']"
         )
 
-        # Si la web cambió sus clases, también inspeccionamos headings.
-        candidatos.extend(soup.select("h1, h2, h3, h4, h5, h6"))
+        log(f"Factor Metal: {len(candidatos)} elementos de título/enlace candidatos detectados")
 
-        # Deduplicar nodos por identidad del objeto.
-        nodos = []
-        ids = set()
         for nodo in candidatos:
-            nodo_id = id(nodo)
-            if nodo_id not in ids:
-                ids.add(nodo_id)
-                nodos.append(nodo)
-
-        log(f"Factor Metal: {len(nodos)} bloques candidatos detectados")
-
-        for nodo in nodos:
-            # Para un enlace/heading aislado, subir al contenedor que tenga
-            # suficiente información del evento.
-            contenedor = nodo
-            texto = limpiar_texto(contenedor.get_text(" ", strip=True))
-
-            for _ in range(6):
-                if fecha_re.search(texto) and extraer_ciudad(texto):
-                    break
-                padre = contenedor.parent
-                if not padre:
-                    break
-                nuevo_texto = limpiar_texto(padre.get_text(" ", strip=True))
-                if len(nuevo_texto) > 6000:
-                    break
-                contenedor = padre
-                texto = nuevo_texto
-
-            if not texto:
+            bloque = encontrar_bloque_evento(nodo)
+            if not bloque:
                 continue
 
+            texto = limpiar_texto(bloque.get_text(" ", strip=True))
             fecha_match = fecha_re.search(texto)
             if not fecha_match:
                 continue
@@ -341,41 +432,27 @@ def scrape_factormetal_playwright(page):
             if ciudad.lower().replace(".", "") not in {"bogotá", "bogota"}:
                 continue
 
-            titulo = limpiar_texto(extraer_titulo(contenedor))
-            if not titulo:
+            titulo = extraer_titulo_desde_nodo(nodo, bloque)
+            if not es_titulo_util(titulo):
                 continue
-
-            # Evitar tomar botones, textos de navegación o bloques que no sean
-            # realmente conciertos.
-            basura = {
-                "eventos", "conciertos", "ver mapa", "agregar a calendario",
-                "comprar", "tickets", "entradas", "más información"
-            }
-            if titulo.lower() in basura:
-                continue
-
-            # Buscar URL individual si existe.
-            link = ""
-            for a in contenedor.select("a[href]"):
-                href = normalizar_url(a.get("href"), url)
-                if "/evento/" in href or "/eventos/" in href:
-                    link = href
-                    break
 
             fecha = fecha_match.group(1)
 
-            # Solo usar el venue si está explícitamente publicado.
-            lugar = ""
-            ubicacion_match = re.search(
-                r"📍\\s*(.+?)(?=\\s+(?:Ver Mapa|Agregar a Calendario)\\b|$)",
-                texto
-            )
-            if ubicacion_match:
-                lugar = limpiar_texto(ubicacion_match.group(1))
+            # Preferir un enlace del propio nodo si existe.
+            link = ""
+            if nodo.name == "a":
+                link = normalizar_url(nodo.get("href"), url)
 
-            # Si no hay URL individual, generar una clave estable basada en
-            # título + fecha. Esto evita perder el evento entre ejecuciones.
             if not link:
+                for a in bloque.select("a[href]"):
+                    href = normalizar_url(a.get("href"), url)
+                    if any(x in href for x in ["/evento/", "/eventos/", "/concierto/", "/conciertos/"]):
+                        link = href
+                        break
+
+            # Si el enlace encontrado es la página general de conciertos,
+            # usar una clave estable para evitar duplicados.
+            if not link or link.rstrip("/") == url.rstrip("/"):
                 slug_base = f"{fecha}-{titulo}"
                 slug = re.sub(r"[^a-z0-9]+", "-", slug_base.lower()).strip("-")
                 link = f"{url}#{slug}"
@@ -384,8 +461,10 @@ def scrape_factormetal_playwright(page):
                 continue
             vistos.add(link)
 
+            lugar = extraer_lugar(bloque, texto)
+
             img_url = None
-            img_tag = contenedor.select_one("img")
+            img_tag = bloque.select_one("img")
             if img_tag:
                 img_url = (
                     img_tag.get("src")
@@ -397,7 +476,7 @@ def scrape_factormetal_playwright(page):
             eventos.append({
                 "titulo": titulo,
                 "fecha": fecha,
-                "lugar": lugar or "Bogotá (venue no especificado)",
+                "lugar": lugar,
                 "link": link,
                 "img": img_url,
                 "fuente": "Factor Metal"
