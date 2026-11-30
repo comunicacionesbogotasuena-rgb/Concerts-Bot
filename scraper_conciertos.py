@@ -293,6 +293,16 @@ def scrape_factormetal_playwright(page):
         ):
             return False
 
+        # La ficha también contiene headings de ubicación. No son eventos.
+        if titulo_sin_icono.lower().startswith(("teatro ", "📍", "bogotá, ", "bogota, ")):
+            return False
+
+        if re.search(r"\b(?:Cra\.?|Carrera)\s*\d+", titulo_sin_icono, re.IGNORECASE):
+            return False
+
+        if re.search(r"\b(?:Bogotá|Bogota),\s*(?:Cundinamarca|Bogota D\.?C\.?)\b", titulo_sin_icono, re.IGNORECASE):
+            return False
+
         return True
 
     def encontrar_bloque_evento(nodo):
