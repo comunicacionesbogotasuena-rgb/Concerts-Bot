@@ -244,18 +244,18 @@ def scrape_factormetal_playwright(page):
         "septiembre|octubre|noviembre|diciembre"
     )
     fecha_re = re.compile(
-        rf"\\b(\\d{{1,2}}\\s+(?:{meses})\\s*,?\\s*\\d{{4}})\\b",
+        rf"\b(\d{{1,2}}\s+(?:{meses})\s*,?\s*\d{{4}})\b",
         re.IGNORECASE
     )
 
     def limpiar_texto(texto):
-        texto = re.sub(r"\\s+", " ", texto or "").strip()
+        texto = re.sub(r"\s+", " ", texto or "").strip()
         return texto.strip(" -·|")
 
     def extraer_ciudad(texto):
         patrones = [
-            r"@\\s*(Bogot(?:á|a)|Medell(?:í|i)n|Cali|Barranquilla)\\b",
-            r"\\b(Bogot(?:á|a))\\b"
+            r"@\s*(Bogot(?:á|a)|Medell(?:í|i)n|Cali|Barranquilla)\b",
+            r"\b(Bogot(?:á|a))\b"
         ]
         for patron in patrones:
             m = re.search(patron, texto, re.IGNORECASE)
@@ -367,7 +367,7 @@ def scrape_factormetal_playwright(page):
             # Solo usar el venue si está explícitamente publicado.
             lugar = ""
             ubicacion_match = re.search(
-                r"📍\\s*(.+?)(?=\\s+(?:Ver Mapa|Agregar a Calendario)\\b|$)",
+                r"📍\s*(.+?)(?=\s+(?:Ver Mapa|Agregar a Calendario)\b|$)",
                 texto
             )
             if ubicacion_match:
