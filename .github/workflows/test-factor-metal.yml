@@ -1,0 +1,55 @@
+name: Test Factor Metal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-factor-metal:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+        with:
+          ref: fix/factor-metal-scraper
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          pip install requests beautifulsoup4 playwright
+          playwright install --with-deps chromium
+
+      - name: Probar Factor Metal
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from scraper_conciertos import scrape_factormetal_playwright
+
+          print("=== PRUEBA SEGURA DE FACTOR METAL ===")
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  headless=True,
+                  args=["--no-sandbox"]
+              )
+              page = browser.new_page()
+              eventos = scrape_factormetal_playwright(page)
+              browser.close()
+
+          print(f"RESULTADO: {len(eventos)} conciertos encontrados")
+
+          for i, evento in enumerate(eventos, 1):
+              print(f"--- Evento {i} ---")
+              print(f"Título: {evento.get('titulo')}")
+              print(f"Fecha: {evento.get('fecha')}")
+              print(f"Lugar: {evento.get('lugar')}")
+              print(f"Link: {evento.get('link')}")
+              print(f"Fuente: {evento.get('fuente')}")
+          PY

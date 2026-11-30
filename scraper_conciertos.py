@@ -239,94 +239,158 @@ def scrape_factormetal_playwright(page):
     url = "https://www.factormetal.com/conciertos/"
     vistos = set()
 
+    meses = (
+        "enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
+        "septiembre|octubre|noviembre|diciembre"
+    )
+    fecha_re = re.compile(
+        rf"\\b(\\d{{1,2}}\\s+(?:{meses})\\s*,?\\s*\\d{{4}})\\b",
+        re.IGNORECASE
+    )
+
+    def limpiar_texto(texto):
+        texto = re.sub(r"\\s+", " ", texto or "").strip()
+        return texto.strip(" -·|")
+
+    def extraer_ciudad(texto):
+        patrones = [
+            r"@\\s*(Bogot(?:á|a)|Medell(?:í|i)n|Cali|Barranquilla)\\b",
+            r"\\b(Bogot(?:á|a))\\b"
+        ]
+        for patron in patrones:
+            m = re.search(patron, texto, re.IGNORECASE)
+            if m:
+                return m.group(1)
+        return ""
+
+    def extraer_titulo(contenedor):
+        candidatos = contenedor.select("h1, h2, h3, h4, h5, h6, .entry-title, .tribe-events-list-event-title, .tribe-events-calendar-list__event-title")
+        for tag in candidatos:
+            texto = limpiar_texto(tag.get_text(" ", strip=True))
+            if texto and len(texto) >= 4:
+                return texto
+
+        # Fallback: buscar el enlace del evento.
+        for a in contenedor.select("a[href*='/evento/'], a[href*='/eventos/']"):
+            texto = limpiar_texto(a.get_text(" ", strip=True))
+            if texto and len(texto) >= 4:
+                return texto
+
+        return ""
+
     try:
         log("Abriendo Factor Metal (Agenda de Conciertos)...")
-        page.goto(url, timeout=25000, wait_until="domcontentloaded")
-        page.wait_for_timeout(3000)
+        page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        page.wait_for_timeout(4000)
 
         html = page.content()
         soup = BeautifulSoup(html, "html.parser")
 
-        # La agenda actual presenta los eventos como bloques con H2 + fecha + ubicación.
-        headings = soup.select("h2")
-        log(f"Factor Metal: {len(headings)} títulos de eventos potenciales detectados")
-
-        meses = (
-            "enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
-            "septiembre|octubre|noviembre|diciembre"
+        # La estructura de Factor Metal puede cambiar. No dependemos solo de H2:
+        # probamos bloques de eventos, artículos y enlaces de evento.
+        candidatos = soup.select(
+            ".type-tribe_events, "
+            ".tribe-events-calendar-list__event-row, "
+            "article, "
+            ".event-item, "
+            "[class*='event'], "
+            "a[href*='/evento/'], "
+            "a[href*='/eventos/']"
         )
-        fecha_re = re.compile(
-            rf"(\d{{1,2}}\s+(?:{meses})\s*,\s*\d{{4}})",
-            re.IGNORECASE
-        )
 
-        for h2 in headings:
-            titulo = h2.get_text(" ", strip=True)
-            if not titulo or "@" not in titulo or len(titulo) < 4:
-                continue
+        # Si la web cambió sus clases, también inspeccionamos headings.
+        candidatos.extend(soup.select("h1, h2, h3, h4, h5, h6"))
 
-            # Factor Metal es una agenda nacional; BogotáSuena solo debe
-            # procesar eventos cuya ciudad sea Bogotá.
-            ciudad_match = re.search(r"@\s*([^@]+?)\s*$", titulo)
-            if not ciudad_match:
-                continue
+        # Deduplicar nodos por identidad del objeto.
+        nodos = []
+        ids = set()
+        for nodo in candidatos:
+            nodo_id = id(nodo)
+            if nodo_id not in ids:
+                ids.add(nodo_id)
+                nodos.append(nodo)
 
-            ciudad = ciudad_match.group(1).strip()
-            if ciudad.lower().replace(".", "") not in {"bogotá", "bogota"}:
-                continue
+        log(f"Factor Metal: {len(nodos)} bloques candidatos detectados")
 
-            # Buscar el bloque mínimo que contiene este evento completo.
-            contenedor = None
-            padre = h2
-            for _ in range(7):
-                padre = padre.parent
+        for nodo in nodos:
+            # Para un enlace/heading aislado, subir al contenedor que tenga
+            # suficiente información del evento.
+            contenedor = nodo
+            texto = limpiar_texto(contenedor.get_text(" ", strip=True))
+
+            for _ in range(6):
+                if fecha_re.search(texto) and extraer_ciudad(texto):
+                    break
+                padre = contenedor.parent
                 if not padre:
                     break
-                texto_padre = padre.get_text(" ", strip=True)
-                if (
-                    fecha_re.search(texto_padre)
-                    and "Agregar a Calendario" in texto_padre
-                    and len(padre.find_all("h2")) == 1
-                ):
-                    contenedor = padre
+                nuevo_texto = limpiar_texto(padre.get_text(" ", strip=True))
+                if len(nuevo_texto) > 6000:
                     break
+                contenedor = padre
+                texto = nuevo_texto
 
-            if not contenedor:
+            if not texto:
                 continue
 
-            texto = contenedor.get_text(" ", strip=True)
             fecha_match = fecha_re.search(texto)
             if not fecha_match:
                 continue
 
+            ciudad = extraer_ciudad(texto)
+            if ciudad.lower().replace(".", "") not in {"bogotá", "bogota"}:
+                continue
+
+            titulo = limpiar_texto(extraer_titulo(contenedor))
+            if not titulo:
+                continue
+
+            # Evitar tomar botones, textos de navegación o bloques que no sean
+            # realmente conciertos.
+            basura = {
+                "eventos", "conciertos", "ver mapa", "agregar a calendario",
+                "comprar", "tickets", "entradas", "más información"
+            }
+            if titulo.lower() in basura:
+                continue
+
+            # Buscar URL individual si existe.
+            link = ""
+            for a in contenedor.select("a[href]"):
+                href = normalizar_url(a.get("href"), url)
+                if "/evento/" in href or "/eventos/" in href:
+                    link = href
+                    break
+
             fecha = fecha_match.group(1)
 
-            # Solo usar el venue si Factor Metal lo publica explícitamente.
-            # Si no aparece, no inventamos uno.
+            # Solo usar el venue si está explícitamente publicado.
             lugar = ""
             ubicacion_match = re.search(
-                r"📍\s*(.+?)(?=\s+(?:Ver Mapa|Agregar a Calendario)\b|$)",
+                r"📍\\s*(.+?)(?=\\s+(?:Ver Mapa|Agregar a Calendario)\\b|$)",
                 texto
             )
             if ubicacion_match:
-                lugar = ubicacion_match.group(1).strip(" -")
+                lugar = limpiar_texto(ubicacion_match.group(1))
 
-            # La agenda no ofrece un enlace individual utilizable por evento.
-            # Se conserva un fragmento estable para deduplicación/historial.
-            slug_base = f"{fecha}-{titulo}"
-            slug = re.sub(r"[^a-z0-9]+", "-", slug_base.lower()).strip("-")
-            link = f"{url}#{slug}"
+            # Si no hay URL individual, generar una clave estable basada en
+            # título + fecha. Esto evita perder el evento entre ejecuciones.
+            if not link:
+                slug_base = f"{fecha}-{titulo}"
+                slug = re.sub(r"[^a-z0-9]+", "-", slug_base.lower()).strip("-")
+                link = f"{url}#{slug}"
 
             if link in vistos:
                 continue
             vistos.add(link)
 
-            img_tag = contenedor.select_one("img")
             img_url = None
+            img_tag = contenedor.select_one("img")
             if img_tag:
                 img_url = (
                     img_tag.get("src")
                     or img_tag.get("data-src")
+                    or img_tag.get("data-lazy-src")
                     or ""
                 ).strip() or None
 
