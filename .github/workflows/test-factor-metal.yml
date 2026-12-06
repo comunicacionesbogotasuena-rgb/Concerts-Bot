@@ -2,6 +2,7 @@ name: Test Factor Metal
 
 on:
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
@@ -13,8 +14,6 @@ jobs:
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
-        with:
-          ref: fix/factor-metal-scraper
 
       - name: Instalar Python
         uses: actions/setup-python@v5
